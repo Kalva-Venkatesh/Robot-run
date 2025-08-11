@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Robot Jump — Simple Runner</title>
+  <style>
+    :root{--bg:#0f1724;--ground:#111827;--robot:#10b981;--ob:#ef4444;--text:#e6eef8}
+    html,body{height:100%;margin:0;font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial;}
+    body{display:flex;align-items:center;justify-content:center;background:linear-gradient(180deg,var(--bg),#061021);color:var(--text)}
+    .wrap{width:900px;max-width:95vw;background:linear-gradient(180deg,#08102433,#0000);border-radius:12px;padding:14px;box-shadow:0 10px 30px rgba(2,6,23,.7)}
+    header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+    h1{font-size:18px;margin:0}
+    .hud{display:flex;gap:10px;align-items:center}
+    .hud div{background:#0b1220;padding:6px 10px;border-radius:8px;font-weight:600}
+    canvas{display:block;background:linear-gradient(180deg,#072034,#02101b);border-radius:8px;width:100%;height:450px}
+    .controls{margin-top:10px;display:flex;gap:8px;align-items:center}
+    button{background:#0b1220;color:var(--text);border:1px solid #14314a;padding:8px 12px;border-radius:8px;cursor:pointer}
+    .hint{opacity:.8;font-size:13px}
+    .footer{margin-top:10px;font-size:13px;color:#9fb3c9}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>🤖 Robot Jump</h1>
+      <div class="hud">
+        <div id="score">Score: 0</div>
+        <div id="speed">Speed: 6</div>
+      </div>
+    </header>
+
+    <canvas id="game"></canvas>
+
+    <div class="controls">
+      <button id="startBtn">Start / Restart</button>
+      <div class="hint">Controls: Space / Click / Tap to jump</div>
+      <button id="muteBtn">🔊 Mute</button>
+    </div>
+
+    <div class="footer">Speed increases slowly over time — dodge the silly obstacles! Built with plain HTML/CSS/JS.</div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let W = 900, H = 450;
+  const DPR = Math.min(window.devicePixelRatio || 1, 2);
+  function resize(){
+    const rect = canvas.getBoundingClientRect();
+    W = rect.width || 900; H = rect.height || 450;
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    // redraw on resize
+    if (!running) drawWelcome(); else draw();
+  }
+  window.addEventListener('resize', resize);
+
+  // Game state
+  let running = false;
+  let last = 0;
+  let speed = 1; // horizontal speed base
+  let distance = 0;
+  let spawnTimer = 0;
+  let obstacles = [];
+  let scoreEl = document.getElementById('score');
+  let speedEl = document.getElementById('speed');
+  let mute = false;
+
+  // Robot
+  const robot = {x:80,y:0,w:48,h:48,vy:0,onGround:false,color:'#10b981'};
+  const gravity = 0.9;
+  const jumpForce = -15;
+
+  // Audio (WebAudio) — initialize on first user gesture
+  let audioCtx = null;
+  function ensureAudio(){
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  function playJumpSound(){
+    if (mute) return;
+    ensureAudio();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'sine';
+    o.frequency.value = 450;
+    g.gain.value = 0;
+    o.connect(g);
+    g.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    g.gain.setValueAtTime(0, now);
+    g.gain.linearRampToValueAtTime(0.12, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.45);
+    o.start(now);
+    o.stop(now + 0.5);
+  }
+  function playHitSound(){
+    if (mute) return;
+    ensureAudio();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'square';
+    o.frequency.value = 120;
+    o.connect(g); g.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    g.gain.setValueAtTime(0.18, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.6);
+    o.start(now); o.stop(now + 0.6);
+  }
+
+  // --- NEW: drawGameOver function (fixes ReferenceError) ---
+  function drawGameOver(){
+    // semi-transparent overlay
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, W, H);
+    // texts
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 34px system-ui, sans-serif';
+    ctx.fillText('Game Over', W/2, H/2 - 10);
+    ctx.font = '16px system-ui, sans-serif';
+    ctx.fillText(`Score: ${Math.floor(distance)}`, W/2, H/2 + 20);
+    ctx.fillText('Click or press Space to restart', W/2, H/2 + 46);
+  }
+
+  function reset(){
+    running = false;
+    last = performance.now();
+    speed = 1;
+    distance = 0;
+    obstacles = [];
+    spawnTimer = 0;
+    robot.y = 0; robot.vy = 0; robot.onGround = false;
+    updateHUD();
+    drawWelcome();
+  }
+
+  function start(){
+    running = true;
+    last = performance.now();
+    // ensure robot starts on ground
+    robot.y = groundY() - robot.h; robot.vy = 0; robot.onGround = true;
+    requestAnimationFrame(loop);
+  }
+
+  function groundY(){ return H - 70; }
+
+  function spawnObstacle(){
+    // Obstacle shapes/sizes are "silly"
+    const h = 20 + Math.random()*70;
+    const w = 18 + Math.random()*40;
+    const y = groundY() - h;
+    obstacles.push({x:W + 20, y, w, h, color: '#ef4444'});
+  }
+
+  function updateHUD(){
+    scoreEl.textContent = `Score: ${Math.floor(distance)}`;
+    speedEl.textContent = `Speed: ${Math.round(speed*10)/10}`;
+  }
+
+  function loop(now){
+    if (!running) return;
+    const dt = Math.min((now - last)/16.6667, 4); // dt in ~frames
+    last = now;
+
+    // Increase difficulty over time
+    speed += 0.001 * dt; // gradual acceleration
+    distance += speed * 0.1 * dt;
+
+    // spawn obstacles faster as speed increases
+    spawnTimer -= dt * (speed/6);
+    if (spawnTimer <= 0){
+      spawnObstacle();
+      spawnTimer = 60 - Math.min(40, speed*3 + Math.random()*20);
+    }
+
+    // physics
+    robot.vy += gravity * dt;
+    robot.y += robot.vy * dt;
+    if (robot.y + robot.h >= groundY()){ robot.y = groundY() - robot.h; robot.vy = 0; robot.onGround = true; }
+
+    // move obstacles
+    for (let i = obstacles.length-1; i>=0; i--){
+      obstacles[i].x -= speed * dt * 8; // movement multiplier
+      if (obstacles[i].x + obstacles[i].w < -50) obstacles.splice(i,1);
+    }
+
+    // collision
+    for (const o of obstacles){
+      if (rectIntersect(robot, o)){
+        // hit
+        playHitSound();
+        running = false;
+        // draw final frame and overlay
+        draw();
+        drawGameOver();
+        return;
+      }
+    }
+
+    updateHUD();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function rectIntersect(a,b){
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  function drawWelcome(){
+    ctx.clearRect(0,0,W,H);
+    // background
+    ctx.fillStyle = '#041426'; ctx.fillRect(0,0,W,H);
+    // ground
+    ctx.fillStyle = '#0b1220'; ctx.fillRect(0, groundY(), W, H - groundY());
+    // robot
+    drawRobot();
+    // text
+    ctx.fillStyle = '#bcdff6'; ctx.font = '18px system-ui'; ctx.textAlign='center';
+    ctx.fillText('Click Start & press Space / Tap / Click to jump', W/2, H/2 - 30);
+    ctx.fillText('Avoid the silly obstacles — speed increases over time', W/2, H/2 - 8);
+  }
+
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+    // sky
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0,'#052032'); g.addColorStop(1,'#02101b');
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+    // ground
+    ctx.fillStyle = '#07121a'; ctx.fillRect(0, groundY(), W, H - groundY());
+
+    // obstacles
+    for (const o of obstacles){
+      ctx.fillStyle = o.color; ctx.fillRect(o.x, o.y, o.w, o.h);
+      // silly face
+      ctx.fillStyle = '#fff'; ctx.fillRect(o.x + o.w*0.2, o.y + o.h*0.2, Math.max(2,o.w*0.12), Math.max(2,o.h*0.12));
+      ctx.fillRect(o.x + o.w*0.6, o.y + o.h*0.2, Math.max(2,o.w*0.12), Math.max(2,o.h*0.12));
+    }
+
+    // robot shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    const shadowW = robot.w*0.9; ctx.fillRect(robot.x+4, groundY()+4, shadowW, 8);
+
+    drawRobot();
+
+    // score mini
+    ctx.fillStyle = '#bcdff6'; ctx.font = '16px system-ui'; ctx.textAlign='left';
+    ctx.fillText(`Score: ${Math.floor(distance)}`, 12, 26);
+  }
+
+  function drawRobot(){
+    // body
+    ctx.fillStyle = robot.color;
+    // simple rounded rectangle
+    roundRect(ctx, robot.x, robot.y, robot.w, robot.h, 8, true, false);
+    // eye
+    ctx.fillStyle = '#021014'; ctx.fillRect(robot.x + robot.w*0.55, robot.y + robot.h*0.25, 8, 8);
+    // antenna
+    ctx.strokeStyle = '#8ef4d0'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(robot.x + robot.w*0.2, robot.y + 6); ctx.lineTo(robot.x + robot.w*0.2, robot.y - 8); ctx.stroke();
+    ctx.fillStyle = '#ffd166'; ctx.beginPath(); ctx.arc(robot.x + robot.w*0.2, robot.y - 10, 5, 0, Math.PI*2); ctx.fill();
+  }
+
+  function roundRect(ctx, x, y, w, h, r, fill, stroke){
+    if (typeof r === 'undefined') r = 5;
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+    if (fill) ctx.fill();
+    if (stroke) ctx.stroke();
+  }
+
+  // input
+  function doJump(){
+    if (!running) { start(); }
+    if (robot.onGround){
+      robot.vy = jumpForce;
+      robot.onGround = false;
+      playJumpSound();
+    }
+  }
+
+  window.addEventListener('keydown', (e) => { if (e.code === 'Space'){ e.preventDefault(); if(!audioCtx) ensureAudio(); doJump(); } });
+  canvas.addEventListener('mousedown', (e) => { if(!audioCtx) ensureAudio(); doJump(); });
+  canvas.addEventListener('touchstart', (e) => { e.preventDefault(); if(!audioCtx) ensureAudio(); doJump(); }, {passive:false});
+
+  // start/restart/mute buttons
+  document.getElementById('startBtn').addEventListener('click', ()=>{ if(!audioCtx) ensureAudio(); reset(); start(); });
+  document.getElementById('muteBtn').addEventListener('click', () => { mute = !mute; document.getElementById('muteBtn').textContent = mute? '🔇 Muted' : '🔊 Mute'; });
+
+  // initial draw & sizing
+  function initCanvas(){
+    // set style height so we can compute DPR resized properly
+    canvas.style.height = '450px';
+    canvas.style.width = '100%';
+    resize();
+    // place robot on ground
+    robot.y = groundY() - robot.h; robot.onGround = true;
+    drawWelcome();
+  }
+
+  // click to restart when game over
+  canvas.addEventListener('click', (e)=>{ if (!running) { reset(); start(); } });
+
+  // collision for restarting via space when not running
+  window.addEventListener('keydown', (e)=>{ if (e.code === 'Space' && !running){ reset(); start(); } });
+
+  // small 'silly' obstacle variations
+  function makeSillyObstacle(){ /* placeholder if we want more shapes later */ }
+
+  // initialize
+  initCanvas();
+  // expose reset to console
+  window.robotJumpGame = { reset, start };
+})();
+</script>
+</body>
+</html>
